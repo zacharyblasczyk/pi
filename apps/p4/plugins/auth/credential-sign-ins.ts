@@ -43,6 +43,7 @@ import {
 	type PromptId,
 } from "./contract.ts";
 import { messages } from "./messages.ts";
+import { publicText } from "./pi-ai-texts.ts";
 
 /** How long a sign-in may take before it ends. */
 const DEADLINE_MS = 10 * 60_000;
@@ -195,7 +196,7 @@ export function serveCredentialSignIns(host: FacetHost<P4Principal>): void {
 								// Replaced or cancelled: nothing of it is shown any more (the next start or the cancel drops it).
 								if (why === "ended") return;
 								if (why === "failed") reportError(`auth: a sign-in of ${name} failed`, nameOf(error), ctx);
-								const message = why === "failed" ? failedMessage(error) : messages.message(why);
+								const message = why === "failed" ? failedMessage(error, flow) : messages.message(why);
 								update({ status: "ended", ...base, message, notices: state.notices });
 							} finally {
 								running.close();
@@ -394,9 +395,16 @@ class Running {
 	}
 }
 
-/** What the person reads of a flow that failed with `error`: its own words, else that the sign-in failed. */
-function failedMessage(error: unknown): MessageData {
+/**
+ * What the person reads of a flow that failed with `error`, under a key of its own per policy so the form rewords only
+ * pi-ai's: a flow's own words (`failures: "own"`) as they are (`failedWith`; `failed` for none); pi-ai's (the default)
+ * only as far as `publicText` passes them (`failedPiAi`), never a body a provider's server answered (it may hold
+ * tokens), which the form says in the person's words (`pi-ai-texts.ts`).
+ */
+function failedMessage(error: unknown, flow: CredentialFlow): MessageData {
+	// A thrown value: a flow's `Error`, a request's, or anything a dependency throws.
 	const why = error instanceof Error ? error.message.trim() : "";
+	if (flow.failures !== "own") return messages.message("failedPiAi", publicText(why));
 	return why === "" ? messages.message("failed") : messages.message("failedWith", why);
 }
 

@@ -1869,7 +1869,7 @@ use defined).
 
 **External sign-ins** (`pi.auth`). MCP and Providers contribute flows and own their grants. Auth keeps pending
 attempts and unadopted credentials in memory; it does not make Things or grant access to Pi. A kind's sign-in is its
-flow in `CredentialFlows` (`/v1/server/auth`; named as the kind, `flowOf`): `{ flow, methods,
+flow in `CredentialFlows` (`/v1/server/auth`; named as the kind, `flowOf`): `{ flow, methods, failures?,
 run(interaction, { method, thing, browserOrigin? }, ctx) }`, its methods each with a label (a browser login,
 a device code, an API key), `run` asking and telling the person through `interaction` (pi-ai's prompts and events:
 a question, a secret, an address to open, a device code, progress) and answering the credential. `thing` is the thing
@@ -1881,8 +1881,15 @@ is refused and left in place). The attempt makes nothing: whoever adopts it chec
 plugin replaced or removed (a reload) interrupts its running attempt and drops its unadopted result. Another plugin's
 page shows the sign-in with `SignInForm` (`/v1/web/auth`; `forThing` starts it through the thing). The first in plugin
 order wins a flow, so a plugin adds its own or stands in for a built-in kind's (a test's scripted flow,
-`test/plugins/flows-probe`). A flow that throws ends the attempt with its error's text as the person's message
-("The sign-in failed." when it has none).
+`test/plugins/flows-probe`). A flow that throws ends the attempt; its `failures` says whose words the error's text is.
+`"own"` (the MCP server's): written for the person, it is the person's message as it is ("Signing in failed." when it
+has none). `"pi-ai"`, the default (the model providers' flows): pi-ai's login's, written for a terminal and possibly
+holding what a provider's server answered (a token endpoint's body may hold tokens), so Auth's server passes on only
+what its table of pi-ai's failures keeps (`plugins/auth/pi-ai-texts.ts`: pi-ai's words and at most a status or an OAuth
+error code; every failure pi-ai's OAuth flows make pinned to a rule by its test), and a failure no rule takes (a
+request's, a parser's, a text of pi-ai's no rule has yet) as "Signing in to <provider> failed." with at most its HTTP
+status. The default fails closed: a flow that doesn't say loses its wording, never leaks a provider's answer. The form
+says pi-ai's questions, notes and failures in the person's words.
 
 `saveSignInCredential` (`/v1/server/auth`) takes a finished attempt and writes a candidate credential through Secrets.
 The consumer must first authorize the destination. For Connect before Make, keep the attempt ID and call the helper
@@ -4552,7 +4559,8 @@ type CardCall = {
 type ToolCall = CardCall & {
   toolCall: string;                     // the model's tool call id (pi-ai's)
   parked?: true;                        // its slot sleeps: a hook's `sleep`, a durable wait
-  output: string;                       // running output, then the result's text
+  output: string;                       // running output, then the result's text: the tool's own, without the
+                                        // diagnostics Durable appends for the model (they are `diagnostics`)
   details?: JsonValue;                  // live details(), then the result's
   images: readonly ShownImage[];
   diagnostics: readonly ToolDiagnostic[];
@@ -4580,9 +4588,12 @@ type ToolCard = {
   summary?(count: number): { message: MessageData; count: number }; // "Wrote 2 notes"
   hasResult?(call: ToolCall): "after" | "inline" | false;
   Result?: ComponentType<{ call: ToolCall; inline: boolean }>;
-  input?(call: ToolCall): StepCode | null;                          // its step's input; null: none to show
+  input?(call: ToolCall): StepCode | null;                          // its step's input; null: none to show (not asked
+                                                                    // for cut arguments: their text shows)
   output?(call: ToolCall): StepCode | null;                         // its step's output; null: none
-  Detail?: ComponentType<{ call: ToolCall }>;                       // its step's part in place of the output
+  Detail?: ComponentType<{ call: ToolCall }>;                       // its step's part in place of the output; also a
+                                                                    // script's call's (whole arguments, no CallDetail):
+                                                                    // no diagnostics, its error as its output
   CallInput?: ComponentType<{ call: NestedCall }>;                  // when a script calls it
   CallDetail?: ComponentType<{ call: NestedCall }>;
   standalone?: true;                                                // its calls are rows of their own
@@ -4593,8 +4604,9 @@ type ArrivedCall = { name: string; session: SessionId; args: JsonObject; details
 ```
 
 - **Where the fields come from:** live, from Durable's slots (`pending`, `running`, `sleeping` and `waiting` →
-  `parked`, `done`) with their running output and `details()`; settled, from the result entry (its text, `details`,
-  images, diagnostics; a model result stores no `structuredOutput`) and, for a script, its `details.calls` (cut
+  `parked`, `done`) with their running output and `details()`; settled, from the result entry (its text without the
+  diagnostics Durable appends to it, `details`, images, diagnostics, the time it ran; a model result stores no
+  `structuredOutput`) and, for a script, its `details.calls` (cut
   arguments, ok, error or cancelled). A field the producer didn't keep stays absent.
 - **States:** a parked call shows as parked. `interrupted` (a restart cut it, not run again) counts as an error. A
   settled call's state is its result's: its last diagnostic's code (`interrupted`; `aborted` and `abandoned` as
@@ -4606,22 +4618,44 @@ type ArrivedCall = { name: string; session: SessionId; args: JsonObject; details
   and count ("used web_fetch 3 times"). Its steps are never rows of the transcript: pressed, the line shows the run in
   the steps view.
 - **The steps view** (`StepsPane`, the transcript plugin's own side entry of `SessionParts`): one run on a timeline,
-  each step its words (`running` while it runs, else `describe`) and its `description` (left out: why it failed, else
-  the first line of the card's `input`), opening to its `input` (left out: the arguments as JSON) and its `output`
-  (left out: its text; `Detail` in its place where the card has one; an image result as its images), as code with a
-  copy button. Its piece names the conversation, the run by its first step's id and the step opened; a press on the
-  line opens it at the step in front, at its end from the newest step or the summary, and the line keeps its pressed
-  look while the view shows its run. Where a session shows without an area (its own view) the line only turns.
+  each step its words (`running` while it runs, else `describe`), its title line ending, never cut, with how it failed
+  (its card's `failure` word, "exit 1", else Failed or Interrupted, as a step row says it) and, once it ran, how long it
+  took ("exit 1 · 2.3s"), and its `description` (left out: why it failed, else the first line of the card's `input`),
+  opening to its `input` (left out: the arguments as JSON) and its `output` (left out: its text, or for a failure
+  without text its error diagnostics' words; `null`: nothing; `Detail` in its place where the card has one; an image
+  result as its images), as code with a copy button; under them Durable's warnings ("Output truncated…") and a read cut
+  short ("Showing lines 1-2000 of 5000", an info note coded `truncated`, its hint to the model left out), each a quiet
+  line, its other info notes left out. A picture (a result's, a message's) opens the transcript's viewer (Elanor's
+  `ImageViewer`) as a sheet, Back closing it, stepping through all of that result's or message's pictures. Its piece
+  names the conversation, the run by its first step's id and the step opened; a press on the line opens it at the step
+  in front, at its end from the newest step or the summary, and the line keeps its pressed look while the view shows its
+  run. Where a session shows without an area (its own view) the line only turns.
 - **Results** (Max's Transcript spec, "Result"): a call whose card's `hasResult` says `after` shows its `Result` after
   its turn's answer (once the turn is over), the turn's results one below the other; `inline` right after the call, the
   run's line split around it. A card with a `Result` and no `hasResult` is `after`. Never inside the run's line.
 - **Code mode's card** (the transcript plugin's): "Ran a script" ("Running a script" while it runs), summary "Ran 2
-  scripts", its description the script's first line when it is a comment, its input the script (JavaScript); its
-  detail the calls' count and failures ("4 calls, 1 failed") and each nested call described by its own tool's card
-  (`describe`, `CallInput`, `CallDetail`), the generic words for a tool without one, then the script's result.
-- **Built-in cards:** code mode's; read, write, edit and bash come with their tools' plugin
-  ([ERNDL-1268 Coding Tools](https://linear.app/earendil/issue/ERNDL-1268), planned); the terminal tools' with the terminals plugin
-  and subagent (the subagents plugin's: its words by action, the subagent's name opening its transcript).
+  scripts", its description why it failed (the first line of code mode's error) for a failed script, else its first
+  line when it is a comment; its input the script (JavaScript); its detail the calls under their count and failures
+  ("4 calls, 1 failed"), each a step of its own on one line: its own tool's card's icon and words (the generic words
+  for a tool without one) and at the line's end, never cut, a failure's or a stop's word and the time it took ("Read
+  secrets.json · Failed"). A call opens to what a call of the run shows: its card's `description` (in the opened part,
+  so its line stays one line; not when it failed), `CallInput` (else its `input`), `CallDetail` in place of its
+  output (nothing after it), else while its arguments are whole its `Detail` (a command's terminal, a write's content,
+  an edit's changes), else its error or output (arguments kept only cut show as their text). A waiting call says it
+  waits, whatever draws it; Durable keeps a call's output only while the call runs, so a call over without one says it
+  isn't kept, under its `Detail` or the output part (never under a `CallDetail`). A script's command that exited
+  nonzero is named by its code from the error code mode keeps ("exit 42"). Then the script's output, without the header code mode writes
+  for the model ("Script completed", the wall time, "Output:"), and its images.
+- **Built-in cards:** code mode's; read, write, edit and bash come with their tools' plugin (`plugins/tools`,
+  `coding-cards.tsx`): their words by verb and file name ("Read build.mjs", "Ran npm test"), a file tool's failure in
+  its words with the path it named ("No such file: server/secrets.json"); bash's step one terminal block (`$ command`
+  once, the output's last 10 lines as written until "Show all N lines", why it failed when its exit code doesn't say
+  it, a spilled output's file in a quiet line; its word "exit 1", "timed out" or "aborted"); edit's step its Changes
+  (once done Durable's `details.diff`, else the replacements it asked for, read as Durable's edit reads its arguments),
+  write's its Content in the file's language, never the tool's sentence of success; a diff's added and removed lines
+  marked; a closed block draws only the lines it shows; a written file's link and preview as the result after the
+  answer. The terminal tools' come with the terminals plugin and subagent (the subagents plugin's: its words by action,
+  the subagent's name opening its transcript).
 - **A turn's author** (`turn`): the author of the input that began the call's turn, read from the loaded entries: the
   first input after a turn's end (an answer with no calls, a stop, a failure) or the conversation's start; a steer into
   a running turn doesn't change it; above the loaded entries or after a gap it is absent until a turn ends.
