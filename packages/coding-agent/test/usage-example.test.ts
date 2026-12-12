@@ -1,3 +1,4 @@
+import { CombinedAutocompleteProvider } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import usage from "../examples/extensions/usage.ts";
 import type { ExtensionAPI, ExtensionCommandContext } from "../src/core/extensions/index.ts";
@@ -8,7 +9,8 @@ const token = `header.${Buffer.from(JSON.stringify(account)).toString("base64url
 function setup() {
 	let command: Parameters<ExtensionAPI["registerCommand"]>[1] | undefined;
 	const exec = vi.fn<ExtensionAPI["exec"]>();
-	const api: Pick<ExtensionAPI, "registerCommand" | "exec"> = {
+	const api: Pick<ExtensionAPI, "registerCommand" | "exec" | "on"> = {
+		on: vi.fn(),
 		registerCommand(name, config) {
 			expect(name).toBe("usage");
 			command = config;
@@ -37,12 +39,13 @@ function setup() {
 		},
 	} as unknown as ExtensionCommandContext;
 
+	if (!command) throw new Error("Missing /usage");
+	const { handler, getArgumentCompletions } = command;
 	async function run(args: string) {
-		if (!command) throw new Error("Missing /usage");
-		await command.handler(args, ctx);
+		await handler(args, ctx);
 		return String(notify.mock.lastCall?.[0]);
 	}
-	return { run, exec, getProviderAuth, request };
+	return { run, exec, getProviderAuth, request, getArgumentCompletions };
 }
 
 afterEach(() => {
@@ -51,6 +54,60 @@ afterEach(() => {
 });
 
 describe("usage example", () => {
+	it("completes supported options locally and replaces the full argument once", async () => {
+		const { getArgumentCompletions, exec, getProviderAuth, request } = setup();
+		const provider = new CombinedAutocompleteProvider([{ name: "usage", getArgumentCompletions }], process.cwd());
+		for (const [input, expected] of [
+			["", ["all", "local", "codex", "google", "agy"]],
+			["GO", ["google"]],
+			["co", ["codex"]],
+			["codex", ["codex", "codex resets"]],
+			["codex ", ["codex resets"]],
+			["  CoDeX   re", ["codex resets"]],
+		] as const) {
+			const line = `/usage ${input}`;
+			const suggestions = await provider.getSuggestions([line], 0, line.length, {
+				signal: new AbortController().signal,
+			});
+			if (!suggestions) throw new Error(`No completions for ${line}`);
+			expect(suggestions.items.map((item) => item.value)).toEqual(expected);
+			for (const item of suggestions.items) {
+				expect(item.description).toBeTruthy();
+				const result = provider.applyCompletion([line], 0, line.length, item, suggestions.prefix);
+				expect(result.lines).toEqual([`/usage ${item.value}`]);
+			}
+		}
+		for (const leaf of ["local", "google", "codex resets", "codex auto", "codex redeem", "unknown"]) {
+			expect(await getArgumentCompletions?.(leaf)).toBeNull();
+		}
+		expect(getProviderAuth).not.toHaveBeenCalled();
+		expect(request).not.toHaveBeenCalled();
+		expect(exec).not.toHaveBeenCalled();
+	});
+
+	it("reads saved reset counts without using a CLI, exposing reset IDs or offering writes", async () => {
+		const { run, exec, request } = setup();
+		request
+			.mockResolvedValueOnce(
+				Response.json({
+					rate_limit_reset_credits: { available_count: 1, applicable_available_count: 0, id: "fixture-secret" },
+				}),
+			)
+			.mockResolvedValueOnce(Response.json({}));
+		const text = await run(" CoDeX   resets ");
+		expect(text).toContain("1 saved reset · 0 usable now");
+		expect(text).not.toMatch(/fixture|Bearer/);
+		expect(await run("codex resets")).toContain("Saved reset count unavailable");
+		expect(await run("codex redeem")).toContain("Try /usage");
+		expect(await run("codex auto")).toContain("Try /usage");
+		expect(request).toHaveBeenCalledTimes(2);
+		for (const [url, init] of request.mock.calls) {
+			expect(String(url)).toBe("https://chatgpt.com/backend-api/wham/usage");
+			expect(init?.method ?? "GET").toBe("GET");
+		}
+		expect(exec).not.toHaveBeenCalled();
+	});
+
 	it("keeps local stats offline and rejects unrecognized scopes", async () => {
 		const { run, exec, request, getProviderAuth } = setup();
 		expect(await run("local")).toContain("42 branch tokens · 17% context used");

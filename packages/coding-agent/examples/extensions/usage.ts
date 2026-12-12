@@ -21,14 +21,60 @@ type Platform = (typeof providers)[Provider]["name"] | "Antigravity";
 type Allowance = { window: string; left: number; reset?: number };
 type Report = { name: Platform; windows: Allowance[]; note?: string };
 
+const options = {
+	all: "Show both Pi subscriptions",
+	local: "Show branch tokens and context offline",
+	codex: "Show Codex limits and saved resets",
+	google: "Show the Google AI Ultra allowance in Pi",
+	agy: "Compare Google AI Ultra and Antigravity",
+	"codex resets": "Show saved and usable reset counts",
+};
+
 export default function usage(pi: ExtensionAPI) {
 	let generation = 0;
+	// Tab closes the menu. Keep the next option visible only while the
+	// completed parent is still in the editor.
+	pi.on("session_start", (_event, ctx) => {
+		if (ctx.mode !== "tui") return;
+		ctx.ui.addAutocompleteProvider((current) => ({
+			triggerCharacters: current.triggerCharacters,
+			shouldTriggerFileCompletion: current.shouldTriggerFileCompletion?.bind(current),
+			getSuggestions: current.getSuggestions.bind(current),
+			applyCompletion(...args) {
+				const result = current.applyCompletion(...args);
+				if (result.lines.length === 1 && result.lines[0] === "/usage codex") {
+					let visible = true;
+					ctx.ui.setWidget("usage-options", (_tui, theme) => ({
+						invalidate() {},
+						render(width) {
+							visible = visible && ctx.ui.getEditorText().trimEnd() === "/usage codex";
+							const hint = `resets · ${options["codex resets"]}`;
+							return visible ? [theme.fg("muted", hint.slice(0, width))] : [];
+						},
+					}));
+				}
+				return result;
+			},
+		}));
+	});
 	pi.registerCommand("usage", {
-		description: "Show branch tokens and subscription limits [local|codex|google|agy]",
+		description: "Show branch tokens and subscription limits · type a space for options",
+		getArgumentCompletions(input) {
+			const prefix = input.trimStart().toLowerCase().replace(/\s+/g, " ");
+			// Pi replaces the whole argument. Keep the exact parent selected
+			// so accepting it never changes the command to a child.
+			const items = Object.entries(options)
+				.filter(([value]) => {
+					if (prefix === "codex") return value === prefix || value.startsWith("codex ");
+					return value !== prefix && value.startsWith(prefix) && !value.slice(prefix.length).includes(" ");
+				})
+				.map(([value, description]) => ({ value, label: value, description }));
+			return items.length ? items : null;
+		},
 		handler: async (args, ctx) => {
-			const scope = args.trim().toLowerCase();
-			if (!["", "local", "codex", "google", "agy"].includes(scope)) {
-				ctx.ui.notify("Try /usage [local|codex|google|agy]", "warning");
+			const scope = args.trim().toLowerCase().replace(/\s+/g, " ") || "all";
+			if (!Object.hasOwn(options, scope)) {
+				ctx.ui.notify("Try /usage [all|local|codex [resets]|google|agy]", "warning");
 				return;
 			}
 
@@ -48,8 +94,9 @@ export default function usage(pi: ExtensionAPI) {
 					}),
 				);
 			}
-			if (!scope || scope === "codex") add("Codex", subscription("openai-codex", ctx));
-			if (!scope || scope === "google" || scope === "agy")
+			if (scope === "all" || scope === "codex" || scope === "codex resets")
+				add("Codex", subscription("openai-codex", ctx, scope === "codex resets"));
+			if (scope === "all" || scope === "google" || scope === "agy")
 				add("Google AI Ultra", subscription("google-ai-ultra", ctx));
 			if (scope === "agy") add("Antigravity", antigravity(pi));
 			if (process.stdout.isTTY) show();
@@ -59,7 +106,7 @@ export default function usage(pi: ExtensionAPI) {
 	});
 }
 
-async function subscription(provider: Provider, ctx: ExtensionCommandContext): Promise<Report> {
+async function subscription(provider: Provider, ctx: ExtensionCommandContext, resetsOnly = false): Promise<Report> {
 	const { name, url } = providers[provider];
 	const unavailable = { name, windows: [], note: "Balance unavailable" };
 	const login = { name, windows: [], note: `Check /login ${provider}` };
@@ -119,7 +166,6 @@ async function subscription(provider: Provider, ctx: ExtensionCommandContext): P
 				windows.push({ window, left: 100 - w.used_percent, reset });
 			}
 		}
-		if (!windows.length) return unavailable;
 		const resets = data.rate_limit_reset_credits;
 		const count = record(resets) ? resets.available_count : undefined;
 		let note: string | undefined;
@@ -130,7 +176,8 @@ async function subscription(provider: Provider, ctx: ExtensionCommandContext): P
 				note += ` · ${applicable} usable now`;
 			}
 		}
-		return { name, windows, note };
+		if (resetsOnly) return { name, windows: [], note: note ?? "Saved reset count unavailable" };
+		return windows.length || note ? { name, windows, note } : unavailable;
 	} catch {
 		return unavailable;
 	}
